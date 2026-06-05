@@ -48,6 +48,7 @@ export default function DevDiary() {
   const [commits, setCommits] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [isDemo, setIsDemo] = useState(false);
   const [entries, setEntries] = useState(() => {
     try { return JSON.parse(localStorage.getItem("devdiary_entries") || "[]"); } catch { return []; }
   });
@@ -73,12 +74,17 @@ export default function DevDiary() {
   async function fetchCommits(user) {
     setLoading(true);
     setError("");
+    setIsDemo(false);
     try {
+      // First try: public events API
       const res = await fetch(`https://api.github.com/users/${user}/events/public?per_page=30`);
-      if (!res.ok) throw new Error("User not found");
+      if (!res.ok) {
+        const msg = res.status === 404 ? "GitHub user not found" : res.status === 403 ? "Rate limit hit" : "GitHub API error";
+        throw new Error(msg);
+      }
       const data = await res.json();
       const pushEvents = data.filter(e => e.type === "PushEvent");
-      const allCommits = pushEvents.flatMap(e =>
+      let allCommits = pushEvents.flatMap(e =>
         (e.payload.commits || []).map(c => ({
           sha: c.sha?.slice(0, 7),
           message: c.message,
@@ -86,12 +92,34 @@ export default function DevDiary() {
           repo: e.repo?.name?.split("/")[1] || e.repo?.name,
         }))
       ).slice(0, 12);
-      if (allCommits.length === 0) throw new Error("No recent commits found");
+
+      // Second try: if no push events, fetch their repos and get recent commits
+      if (allCommits.length === 0) {
+        const reposRes = await fetch(`https://api.github.com/users/${user}/repos?sort=pushed&per_page=5`);
+        if (reposRes.ok) {
+          const repos = await reposRes.json();
+          const commitPromises = repos.slice(0, 3).map(r =>
+            fetch(`https://api.github.com/repos/${user}/${r.name}/commits?per_page=4`)
+              .then(r => r.ok ? r.json() : [])
+              .then(commits => Array.isArray(commits) ? commits.map(c => ({
+                sha: c.sha?.slice(0, 7),
+                message: c.commit?.message?.split("\n")[0] || "commit",
+                date: c.commit?.author?.date || new Date().toISOString(),
+                repo: r.name,
+              })) : [])
+              .catch(() => [])
+          );
+          const results = await Promise.all(commitPromises);
+          allCommits = results.flat().slice(0, 12);
+        }
+      }
+
+      if (allCommits.length === 0) throw new Error("No commits found for this user");
       setCommits(allCommits);
       setView("journal");
     } catch (e) {
       setError(e.message);
-      // fallback to sample
+      setIsDemo(true);
       setCommits(SAMPLE_COMMITS);
       setView("journal");
     } finally {
@@ -108,6 +136,7 @@ export default function DevDiary() {
 
   function useSampleData() {
     setUsername("demo");
+    setIsDemo(true);
     setCommits(SAMPLE_COMMITS);
     setView("journal");
   }
@@ -445,6 +474,11 @@ export default function DevDiary() {
                 <h2>Recent commits</h2>
                 <p>{username ? `@${username}` : "sample data"} · {commits.length} commits</p>
               </div>
+              {isDemo && (
+                <div style={{ padding: "10px 24px", background: "rgba(186,117,23,0.1)", borderBottom: "1px solid rgba(186,117,23,0.3)", fontSize: "0.7rem", color: "#EF9F27" }}>
+                  ⚠ Showing demo data — GitHub API rate limit reached or no commits found. Try again in 1 min.
+                </div>
+              )}
               {commits.map(c => (
                 <div
                   key={c.sha}
